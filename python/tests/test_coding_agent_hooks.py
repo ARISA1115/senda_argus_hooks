@@ -65,6 +65,7 @@ def trial_env(monkeypatch, tmp_path):
     monkeypatch.delenv("SENDA_ARGUS_HOOK_FAIL_OPEN", raising=False)
     monkeypatch.delenv("SENDA_ARGUS_HOOK_WAIT_LIMIT_SEC", raising=False)
     monkeypatch.delenv("SENDA_ARGUS_HOOK_REQUEST_TIMEOUT_SEC", raising=False)
+    monkeypatch.delenv("SENDA_ARGUS_RUN_ENVIRONMENT", raising=False)
     return monkeypatch
 
 
@@ -640,3 +641,33 @@ def test_truncation_keeps_the_end_of_a_long_response():
     assert len(out) == hooks.TOOL_RESPONSE_MAX_CHARS
     assert out.endswith("the final instruction")
 
+
+def test_the_run_environment_label_is_sent_with_the_postcall(monkeypatch):
+    call = adapter_for("codex").parse_post(CODEX_POST)
+    server = FakeServer([(200, {})])
+    monkeypatch.setattr(hooks, "post_json", server)
+    assert hooks.send_postcall(call, _config(run_environment="evaluation")) is True
+    assert server.calls[0][1]["run_environment"] == "evaluation"
+
+
+def test_no_label_is_sent_when_none_is_set(monkeypatch):
+    call = adapter_for("codex").parse_post(CODEX_POST)
+    server = FakeServer([(200, {})])
+    monkeypatch.setattr(hooks, "post_json", server)
+    hooks.send_postcall(call, _config())
+    assert "run_environment" not in server.calls[0][1]
+
+
+def test_the_label_is_not_sent_with_the_precheck():
+    call = adapter_for("codex").parse_post(CODEX_POST)
+    body = hooks.build_request_body(call, _config(run_environment="evaluation"))
+    assert "run_environment" not in body
+
+
+@pytest.mark.parametrize(
+    "raw, expected",
+    [("evaluation", "evaluation"), (" Test ", "test"), ("prod", None), ("", None)],
+)
+def test_the_label_is_read_from_the_settings_and_checked(trial_env, raw, expected):
+    trial_env.setenv("SENDA_ARGUS_RUN_ENVIRONMENT", raw)
+    assert hooks.load_hook_config("codex", None).run_environment == expected

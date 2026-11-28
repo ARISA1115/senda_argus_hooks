@@ -32,6 +32,7 @@ from pathlib import Path
 from typing import Any, TextIO
 
 from senda_argus_hooks.core.device_identity import sign_headers
+from senda_argus_hooks.core.runtime import valid_run_environment
 
 PRODUCTS = (
     "claude_code",
@@ -104,6 +105,7 @@ _CONFIG_KEYS = (
     "SENDA_ARGUS_HOOK_FAIL_OPEN",
     "SENDA_ARGUS_HOOK_WAIT_LIMIT_SEC",
     "SENDA_ARGUS_HOOK_REQUEST_TIMEOUT_SEC",
+    "SENDA_ARGUS_RUN_ENVIRONMENT",
 )
 
 
@@ -123,6 +125,9 @@ class HookConfig:
     fail_open: bool = False
     wait_limit_sec: float = DEFAULT_WAIT_LIMIT_SEC
     request_timeout_sec: float = DEFAULT_REQUEST_TIMEOUT_SEC
+    # 実行の環境の札。production、staging、test、evaluation のどれか。SDK の経路と同じ設定を読み、
+    # 許した値でなければ送らない。受け取り側は、鍵に結び付いた主体の呼び出しのときだけ採る。
+    run_environment: str | None = None
 
 
 @dataclass
@@ -251,6 +256,9 @@ def load_hook_config(product: str, config_path: str | None) -> HookConfig:
         fail_open=_to_bool(values.get("SENDA_ARGUS_HOOK_FAIL_OPEN")),
         wait_limit_sec=wait_limit,
         request_timeout_sec=request_timeout,
+        run_environment=valid_run_environment(
+            values.get("SENDA_ARGUS_RUN_ENVIRONMENT")
+        ),
     )
 
 
@@ -514,6 +522,10 @@ def send_postcall(call: ToolCall, config: HookConfig) -> bool:
         try:
             body = build_request_body(call, config)
             body["tool_response"] = truncate_tool_response(call.tool_response)
+            # 札は実行の後の記録でだけ送る。受け取り側は、テストの札の付いた実行からの外部への通信を
+            # 実行の後の記録で判定する。
+            if config.run_environment:
+                body["run_environment"] = config.run_environment
             status, _ = post_json(
                 config.endpoint + POSTCALL_PATH,
                 body,
