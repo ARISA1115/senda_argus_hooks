@@ -227,6 +227,8 @@ class ArgusExporter(BaseExporter):
         _instances.add(self)
         # 直近の _send_once が 2xx で受けられたか。再送しない拒否も (None, None) で返るので別に持つ。
         self._last_ingest_ok = False
+        # 直近の send_sync の HTTP の符号。接続の失敗は None。引き取り型の収集が、400 の拒否と一時的な失敗を分ける。
+        self.last_status: int | None = None
 
     def _reset_locks_after_fork(self) -> None:
         """fork した子で、錠を新しく作る。錠を持っていた親のスレッドは、子に存在しない。"""
@@ -594,14 +596,17 @@ class ArgusExporter(BaseExporter):
         """
         if not events:
             return True
+        self.last_status = None
         payload, headers = self._request(events)
         signed = {**headers, **sign_headers(payload)}
         req = urllib.request.Request(self._url, data=payload, method="POST", headers=signed)
         try:
             with urllib.request.urlopen(req, timeout=self._timeout) as response:
                 status = getattr(response, "status", None) or response.getcode()
+                self.last_status = int(status)
                 raw = self._read_accepted(response, status)
         except urllib.error.HTTPError as exc:
+            self.last_status = exc.code
             self._http_log(f"POST failed status={exc.code} url={self._url}")
             # 保留の符号は 503 で返り、False を返して取り直しの対象に残す。
             code = _terminal_rejection_code(exc) if exc.code not in _RETRY_STATUSES else None
@@ -617,6 +622,18 @@ class ArgusExporter(BaseExporter):
         if ok:
             self._report_discards(headers)
         return ok
+
+    def wait_drained(self, timeout: float = 10.0) -> bool:
+        """積んだ送信がワーカーから出ていくまで待つ。出ていき、直近の送信が 2xx なら True を返す。
+
+        診断の開始の事象のように、後続の事象より先に受け取り側へ届いている必要がある送信が使う。
+        """
+        deadline = time.monotonic() + max(0.0, timeout)
+        while self._queue.unfinished_tasks > 0:
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.02)
+        return self._last_ingest_ok
 
     def _check_unjudged_accept(self, raw: bytes) -> None:
         """受け取り側が判定を省いて受け付けたときに、理由を警告する。"""
