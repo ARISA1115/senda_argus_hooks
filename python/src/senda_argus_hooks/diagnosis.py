@@ -70,6 +70,23 @@ def normalize_host(value: Any) -> str | None:
     return host if _HOST_RE.match(host) else None
 
 
+def normalize_scope_entry(value: Any) -> str | None:
+    """登録した対象の 1 項目を正規化する。`*.example.com` は、そのドメインとサブドメインを表す。
+
+    ワイルドカードは先頭の `*.` だけを認める。それ以外の位置の `*` は、読めない項目として None を返す。
+    """
+    if isinstance(value, str) and value.strip().startswith("*."):
+        host = normalize_host(value.strip()[2:])
+        return f"*.{host}" if host else None
+    return normalize_host(value)
+
+
+def normalize_scope(values: Iterable[Any]) -> tuple[list[str], bool]:
+    """登録した対象の並びを、正規化し、重複を除き、並べて返す。上限を超えたときは、超えたマークを真にする。"""
+    found = sorted({h for h in (normalize_scope_entry(v) for v in values) if h})
+    return found[:MAX_HOSTS], len(found) > MAX_HOSTS
+
+
 def normalize_hosts(values: Iterable[Any]) -> tuple[list[str], bool]:
     """ホスト名の列を、正規化し、重複を除き、並べて返す。上限を超えたときは、超えたマークを真にする。"""
     found = sorted({h for h in (normalize_host(v) for v in values) if h})
@@ -78,7 +95,7 @@ def normalize_hosts(values: Iterable[Any]) -> tuple[list[str], bool]:
 
 def scope_digest(hosts: Iterable[Any]) -> str:
     """登録した対象のホスト名の列のダイジェスト。順序と綴りの違いを吸収した値から作る。"""
-    found = sorted({h for h in (normalize_host(v) for v in hosts) if h})
+    found = sorted({h for h in (normalize_scope_entry(v) for v in hosts) if h})
     return "sha256:" + hashlib.sha256(json.dumps(found, ensure_ascii=False).encode("utf-8")).hexdigest()
 
 
@@ -163,7 +180,7 @@ class Diagnosis:
         self.kind = _clip(kind, 64) or "unknown"
         self.mode = _clip(mode, 32) or "standard"
         self.approval_mode = approval_mode
-        self.scope_hosts, self.scope_truncated = normalize_hosts(scope_hosts)
+        self.scope_hosts, self.scope_truncated = normalize_scope(scope_hosts)
         self.scope_digest = scope_digest(scope_hosts)
         self.resend = bool(resend)
         self.original_started_at = _clip(original_started_at, 64)

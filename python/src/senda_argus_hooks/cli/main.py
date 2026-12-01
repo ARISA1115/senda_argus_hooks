@@ -439,7 +439,11 @@ def cmd_send_jsonl(args) -> int:
     import time
     from pathlib import Path
 
-    from senda_argus_hooks.collectors.jsonl_sender import JsonlSender, MixedTenantError
+    from senda_argus_hooks.collectors.jsonl_sender import (
+        JsonlSender,
+        MixedTenantError,
+        normalize_endpoint,
+    )
     from senda_argus_hooks.exporters.argus import ArgusExporter
 
     endpoint = os.environ.get("SENDA_ARGUS_ENDPOINT", "").strip()
@@ -447,7 +451,7 @@ def cmd_send_jsonl(args) -> int:
         raise ValueError("SENDA_ARGUS_ENDPOINT is required")
     exporter = ArgusExporter(
         {
-            "endpoint": endpoint or "http://localhost:0",
+            "endpoint": normalize_endpoint(endpoint) or "http://localhost:0",
             "api_key": os.environ.get("SENDA_ARGUS_API_KEY", ""),
             "timeout": int(os.environ.get("SENDA_ARGUS_TIMEOUT", "10") or 10),
         }
@@ -479,7 +483,8 @@ def cmd_send_jsonl(args) -> int:
         print(json.dumps(summary, ensure_ascii=False), flush=True)
         if result.quarantined or result.failed:
             print(
-                f"warning: quarantined={result.quarantined} failed={result.failed}",
+                f"warning: quarantined={result.quarantined} failed={result.failed} "
+                f"last_http_status={exporter.last_status}",
                 file=sys.stderr,
                 flush=True,
             )

@@ -89,6 +89,18 @@ class SendResult:
         }
 
 
+INGEST_PATH: Final[str] = "/v1/agent-runs/ingest"
+
+
+def normalize_endpoint(value: str) -> str:
+    """送り先の URL を、取り込みの経路を含まない基底の URL にする。
+
+    取り込みの経路を含む URL を渡しても、経路が二重にならないようにする。二重になると、全ての送信が失敗する。
+    """
+    text = value.strip().rstrip("/")
+    return text.removesuffix(INGEST_PATH).rstrip("/")
+
+
 def _parse_time(value: Any) -> float | None:
     if not isinstance(value, str):
         return None

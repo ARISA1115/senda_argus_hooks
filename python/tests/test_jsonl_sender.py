@@ -9,6 +9,7 @@ from senda_argus_hooks.collectors.jsonl_sender import (
     MAX_LINE_BYTES,
     JsonlSender,
     MixedTenantError,
+    normalize_endpoint,
 )
 
 
@@ -177,3 +178,17 @@ def test_events_older_than_300_seconds_are_counted_as_late(tmp_path):
     rx = Receiver()
     result = JsonlSender(rx.send, rx.last_status, state_path=tmp_path / "s.json", quarantine_path=tmp_path / "q.jsonl", clock=lambda: now).run_once([src])
     assert result.late == 1
+
+
+@pytest.mark.parametrize(
+    "given,expected",
+    [
+        ("https://argus.example.com", "https://argus.example.com"),
+        ("https://argus.example.com/", "https://argus.example.com"),
+        ("https://argus.example.com/v1/agent-runs/ingest", "https://argus.example.com"),
+        ("https://argus.example.com/v1/agent-runs/ingest/", "https://argus.example.com"),
+        ("  https://argus.example.com/prefix/v1/agent-runs/ingest ", "https://argus.example.com/prefix"),
+    ],
+)
+def test_the_endpoint_never_carries_the_ingest_path_twice(given, expected):
+    assert normalize_endpoint(given) == expected

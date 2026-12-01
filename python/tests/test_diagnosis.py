@@ -11,6 +11,7 @@ from senda_argus_hooks.diagnosis import (
     Diagnosis,
     normalize_host,
     normalize_hosts,
+    normalize_scope,
     scope_digest,
 )
 
@@ -144,3 +145,20 @@ def test_resend_marks_the_original_start_time(tmp_path: Path):
     shutdown()
     block = _events(path)[0]["data"]["diagnosis"]
     assert block["resend"] is True and block["original_started_at"] == "2026-11-30T23:00:00+00:00"
+
+
+def test_a_scope_entry_may_be_a_wildcard_domain_and_nothing_else_with_a_star():
+    scope, truncated = normalize_scope(["*.Example.com", "app.example.com", "a*.example.com", "*.", "*"])
+    assert scope == ["*.example.com", "app.example.com"] and truncated is False
+
+
+def test_the_scope_digest_distinguishes_a_domain_from_a_host():
+    assert scope_digest(["*.example.com"]) != scope_digest(["example.com"])
+    assert scope_digest(["*.EXAMPLE.com."]) == scope_digest(["*.example.com"])
+
+
+def test_the_started_event_carries_the_wildcard_entry(tmp_path: Path):
+    path = _setup(tmp_path)
+    Diagnosis("diag-w", kind="web", approval_mode="human", scope_hosts=["*.example.com"]).start()
+    shutdown()
+    assert _events(path)[0]["data"]["diagnosis"]["scope_hosts"] == ["*.example.com"]
