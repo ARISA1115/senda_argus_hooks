@@ -44,7 +44,7 @@ from typing import Any, Final
 logger = logging.getLogger("senda_argus_hooks.collectors.jsonl_sender")
 
 BATCH_SIZE: Final[int] = 200
-# 位置までの先頭の指紋に使うバイト数。置き換えられたファイルを見分ける。
+# 位置までの先頭の fingerprint に使うバイト数。置き換えられたファイルを見分ける。
 HEAD_BYTES: Final[int] = 256
 # 読み取りの前に、全入力から先に拾って送る診断の開始の事象の上限。
 MAX_PRESEND_STARTS: Final[int] = 10_000
@@ -143,7 +143,7 @@ class JsonlSender:
         self._clock = clock
         self._dry = False
         self._tenant: str | None = None
-        # ファイルごとの、先頭の数百バイトの指紋。置き換えられたファイルを、大きさでなく中身で見分ける。
+        # ファイルごとの、先頭の数百バイトの fingerprint。置き換えられたファイルを、大きさでなく中身で見分ける。
         self._heads: dict[str, tuple[int, str]] = {}
         self._pre_sent: set[str] = set()
         self._offsets: dict[str, int] = self._load_state()
@@ -223,7 +223,7 @@ class JsonlSender:
 
     @staticmethod
     def _head_digest(path: Path, length: int) -> str | None:
-        """ファイルの先頭 length バイトの指紋。読めない、または短いときは None を返す。"""
+        """ファイルの先頭 length バイトの fingerprint。読めない、または短いときは None を返す。"""
         try:
             with path.open("rb") as handle:
                 data = handle.read(length)
@@ -236,7 +236,7 @@ class JsonlSender:
     def _resume_offset(self, path: Path, key: str, size: int) -> int:
         """保存した位置を、同じファイルのときだけ採る。置き換えられたファイルは、最初から読む。
 
-        大きさだけでは、同じ大きさか、より大きい置き換えを見分けられない。位置までの先頭の指紋が違えば、
+        大きさだけでは、同じ大きさか、より大きい置き換えを見分けられない。位置までの先頭の fingerprint が違えば、
         別のファイルとして、最初から読み直す。受け取り側が event_id で重複を除く。
         """
         offset = self._offsets.get(key, 0)
