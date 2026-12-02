@@ -162,3 +162,18 @@ def test_the_started_event_carries_the_wildcard_entry(tmp_path: Path):
     Diagnosis("diag-w", kind="web", approval_mode="human", scope_hosts=["*.example.com"]).start()
     shutdown()
     assert _events(path)[0]["data"]["diagnosis"]["scope_hosts"] == ["*.example.com"]
+
+
+def test_a_truncated_scope_keeps_one_digest_for_the_start_and_every_call(tmp_path: Path):
+    path = _setup(tmp_path)
+    many = [f"h{i:03d}.example.com" for i in range(40)]
+    d = Diagnosis("diag-trunc", kind="web", approval_mode="human", scope_hosts=many)
+    d.start()
+    d.tool_requested("nmap", destinations=["h001.example.com"])
+    shutdown()
+    events = _events(path)
+    started = events[0]["data"]["diagnosis"]
+    call = events[1]["data"]["tool"]
+    assert started["scope_truncated"] is True
+    assert len(started["scope_hosts"]) == 32
+    assert call["scope_digest"] == started["scope_digest"]

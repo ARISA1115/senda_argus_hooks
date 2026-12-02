@@ -298,7 +298,9 @@ class Diagnosis:
             "purpose_id": derive_tool_purpose_id(framework="diagnosis", tool_name=str(tool_name), tool_type=TOOL_TYPE),
             "arguments_hash": sha256_value(arguments),
             "destination_hosts": hosts,
-            "scope_digest": scope_digest(scope_hosts if scope_hosts is not None else self.scope_hosts),
+            # 範囲を渡さない呼び出しは、診断の開始で出したダイジェストをそのまま使う。登録した対象が上限で切れていても、
+            # 切った後の並びから作り直すと、開始のものと食い違い、全ての呼び出しが範囲の変更になる。
+            "scope_digest": scope_digest(scope_hosts) if scope_hosts is not None else self.scope_digest,
         }
         if truncated:
             tool["destination_hosts_truncated"] = True

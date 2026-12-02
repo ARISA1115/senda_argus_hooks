@@ -192,3 +192,94 @@ def test_events_older_than_300_seconds_are_counted_as_late(tmp_path):
 )
 def test_the_endpoint_never_carries_the_ingest_path_twice(given, expected):
     assert normalize_endpoint(given) == expected
+
+
+def test_a_start_after_the_round_cap_is_still_sent_before_the_calls(tmp_path, monkeypatch):
+    from senda_argus_hooks.collectors import jsonl_sender
+
+    monkeypatch.setattr(jsonl_sender, "MAX_EVENTS_PER_ROUND", 3)
+    src = tmp_path / "a.jsonl"
+    calls = [ev(i, "tool_call.requested") for i in range(1, 8)]
+    write(src, [*calls, ev(99, "agent.run.started", ts="2026-12-01T00:00:50+00:00")])
+    rx = Receiver()
+    result = sender(tmp_path, rx, batch_size=2).run_once([src])
+    assert rx.ids()[0] == "e99"
+    assert sorted(rx.ids()) == sorted([*(f"e{i}" for i in range(1, 8)), "e99"])
+    assert len(rx.ids()) == 8  # 開始の事象を二重に送らない
+    assert result.sent == 8 and result.read == 8
+
+
+def test_a_start_in_a_later_file_is_sent_before_the_calls_of_an_earlier_file(tmp_path, monkeypatch):
+    from senda_argus_hooks.collectors import jsonl_sender
+
+    monkeypatch.setattr(jsonl_sender, "MAX_EVENTS_PER_ROUND", 2)
+    (tmp_path / "in").mkdir()
+    write(tmp_path / "in" / "a.jsonl", [ev(i, "tool_call.requested") for i in range(1, 6)])
+    write(tmp_path / "in" / "b.jsonl", [ev(50, "agent.run.started", ts="2026-12-01T00:00:59+00:00")])
+    rx = Receiver()
+    sender(tmp_path, rx).run_once([tmp_path / "in"])
+    assert rx.ids()[0] == "e50"
+    assert len(rx.ids()) == 6
+
+
+def test_a_rejected_start_is_isolated_once_not_twice(tmp_path):
+    src = tmp_path / "a.jsonl"
+    write(src, [ev(1, "tool_call.requested"), ev(9, "agent.run.started")])
+    rx = Receiver(reject_ids={"e9"})
+    result = sender(tmp_path, rx).run_once([src])
+    assert result.quarantined == 1
+    assert len((tmp_path / "q.jsonl").read_text().splitlines()) == 1
+    assert rx.ids() == ["e1"]
+
+
+def test_a_start_that_was_already_sent_in_an_earlier_run_is_not_sent_again(tmp_path):
+    src = tmp_path / "a.jsonl"
+    write(src, [ev(9, "agent.run.started"), ev(1, "tool_call.requested")])
+    rx = Receiver()
+    sender(tmp_path, rx).run_once([src])
+    with src.open("a", encoding="utf-8") as h:
+        h.write(json.dumps(ev(2, "tool_call.requested")) + "\n")
+    sender(tmp_path, rx).run_once([src])
+    assert rx.ids().count("e9") == 1
+    assert sorted(rx.ids()) == ["e1", "e2", "e9"]
+
+
+def test_a_replaced_file_of_the_same_size_is_read_from_the_start(tmp_path):
+    src = tmp_path / "a.jsonl"
+    write(src, [ev(i) for i in range(1, 6)])
+    rx = Receiver()
+    sender(tmp_path, rx).run_once([src])
+    size = src.stat().st_size
+    write(src, [ev(i, event_type="llm.request", run="run_b").copy() | {"event_id": f"f{i}"} for i in range(1, 6)])
+    assert src.stat().st_size == size
+    result = sender(tmp_path, rx).run_once([src])
+    assert result.sent == 5 and result.quarantined == 0
+    assert rx.ids()[-5:] == [f"f{i}" for i in range(1, 6)]
+
+
+def test_a_replaced_file_that_grew_past_the_saved_position_is_read_from_the_start(tmp_path):
+    src = tmp_path / "a.jsonl"
+    write(src, [ev(i) for i in range(1, 4)])
+    rx = Receiver()
+    sender(tmp_path, rx).run_once([src])
+    write(src, [ev(i) | {"event_id": f"g{i}"} for i in range(1, 12)])
+    result = sender(tmp_path, rx).run_once([src])
+    assert result.sent == 11 and result.quarantined == 0
+
+
+def test_an_appended_file_keeps_its_position(tmp_path):
+    src = tmp_path / "a.jsonl"
+    write(src, [ev(i) for i in range(1, 4)])
+    rx = Receiver()
+    sender(tmp_path, rx).run_once([src])
+    with src.open("a", encoding="utf-8") as h:
+        h.write(json.dumps(ev(4)) + "\n")
+    assert sender(tmp_path, rx).run_once([src]).sent == 1
+
+
+def test_a_state_file_from_the_older_format_is_still_read(tmp_path):
+    src = tmp_path / "a.jsonl"
+    write(src, [ev(i) for i in range(1, 4)])
+    (tmp_path / "state.json").write_text(json.dumps({"offsets": {str(src.resolve()): src.stat().st_size}}), encoding="utf-8")
+    rx = Receiver()
+    assert sender(tmp_path, rx).run_once([src]).sent == 0

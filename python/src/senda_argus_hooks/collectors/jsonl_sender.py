@@ -29,6 +29,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -43,6 +44,10 @@ from typing import Any, Final
 logger = logging.getLogger("senda_argus_hooks.collectors.jsonl_sender")
 
 BATCH_SIZE: Final[int] = 200
+# 位置までの先頭の指紋に使うバイト数。置き換えられたファイルを見分ける。
+HEAD_BYTES: Final[int] = 256
+# 読み取りの前に、全入力から先に拾って送る診断の開始の事象の上限。
+MAX_PRESEND_STARTS: Final[int] = 10_000
 MAX_LINE_BYTES: Final[int] = 1_000_000
 # 読み取り 1 回で持つ件数の上限。順序の入れ替えと位置の計算を、メモリに載る範囲で行う。
 MAX_EVENTS_PER_ROUND: Final[int] = 5_000
@@ -138,6 +143,9 @@ class JsonlSender:
         self._clock = clock
         self._dry = False
         self._tenant: str | None = None
+        # ファイルごとの、先頭の数百バイトの指紋。置き換えられたファイルを、大きさでなく中身で見分ける。
+        self._heads: dict[str, tuple[int, str]] = {}
+        self._pre_sent: set[str] = set()
         self._offsets: dict[str, int] = self._load_state()
 
     # ----- 状態 -----
@@ -149,6 +157,16 @@ class JsonlSender:
         offsets = raw.get("offsets") if isinstance(raw, dict) else None
         tenant = raw.get("tenant_id") if isinstance(raw, dict) else None
         self._tenant = tenant if isinstance(tenant, str) and tenant else None
+        heads = raw.get("heads") if isinstance(raw, dict) else None
+        if isinstance(heads, dict):
+            for key, item in heads.items():
+                if (
+                    isinstance(item, list)
+                    and len(item) == 2
+                    and isinstance(item[0], int)
+                    and isinstance(item[1], str)
+                ):
+                    self._heads[str(key)] = (item[0], item[1])
         if not isinstance(offsets, dict):
             return {}
         return {str(k): int(v) for k, v in offsets.items() if isinstance(v, int) and v >= 0}
@@ -156,7 +174,14 @@ class JsonlSender:
     def _save_state(self) -> None:
         self._state_path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self._state_path.with_suffix(self._state_path.suffix + ".tmp")
-        tmp.write_text(json.dumps({"offsets": self._offsets, "tenant_id": self._tenant}, ensure_ascii=False), encoding="utf-8")
+        tmp.write_text(json.dumps(
+                {
+                    "offsets": self._offsets,
+                    "heads": {k: list(v) for k, v in self._heads.items()},
+                    "tenant_id": self._tenant,
+                },
+                ensure_ascii=False,
+            ), encoding="utf-8")
         os.replace(tmp, self._state_path)
 
     # ----- 隔離 -----
@@ -196,6 +221,43 @@ class JsonlSender:
                 unique.append(real)
         return unique
 
+    @staticmethod
+    def _head_digest(path: Path, length: int) -> str | None:
+        """ファイルの先頭 length バイトの指紋。読めない、または短いときは None を返す。"""
+        try:
+            with path.open("rb") as handle:
+                data = handle.read(length)
+        except OSError:
+            return None
+        if len(data) < length:
+            return None
+        return hashlib.sha256(data).hexdigest()
+
+    def _resume_offset(self, path: Path, key: str, size: int) -> int:
+        """保存した位置を、同じファイルのときだけ採る。置き換えられたファイルは、最初から読む。
+
+        大きさだけでは、同じ大きさか、より大きい置き換えを見分けられない。位置までの先頭の指紋が違えば、
+        別のファイルとして、最初から読み直す。受け取り側が event_id で重複を除く。
+        """
+        offset = self._offsets.get(key, 0)
+        if offset <= 0:
+            return 0
+        if offset > size:
+            return 0
+        saved = self._heads.get(key)
+        if saved is not None and self._head_digest(path, saved[0]) != saved[1]:
+            return 0
+        return offset
+
+    def _remember_head(self, key: str, offset: int) -> None:
+        if offset <= 0:
+            self._heads.pop(key, None)
+            return
+        length = min(HEAD_BYTES, offset)
+        digest = self._head_digest(Path(key), length)
+        if digest is not None:
+            self._heads[key] = (length, digest)
+
     def _read_round(self, files: list[Path], result: SendResult) -> list[_Line]:
         lines: list[_Line] = []
         for path in files:
@@ -206,10 +268,10 @@ class JsonlSender:
                 size = path.stat().st_size
             except OSError:
                 continue
-            offset = self._offsets.get(key, 0)
-            if offset > size:
-                offset = 0  # ファイルが置き換えられた。最初から読み直し、重複は受け取り側が除く。
-                self._offsets[key] = 0
+            offset = self._resume_offset(path, key, size)
+            if offset != self._offsets.get(key, 0):
+                self._offsets[key] = offset  # 置き換えられたファイル。最初から読み直す。
+                self._remember_head(key, offset)
             with path.open("rb") as handle:
                 handle.seek(offset)
                 position = offset
@@ -245,7 +307,8 @@ class JsonlSender:
                         result.quarantined += 1
                         lines.append(_Line(key, position, None, True))
                         continue
-                    lines.append(_Line(key, position, event))
+                    done = str(event.get("event_id") or "") in self._pre_sent
+                    lines.append(_Line(key, position, event, done))
         return lines
 
     # ----- 送信 -----
@@ -294,6 +357,7 @@ class JsonlSender:
                     break
                 end = item.end
             self._offsets[path] = end
+            self._remember_head(path, end)
 
     def _check_tenants(self, lines: list[_Line]) -> None:
         """記録が組織の識別子を持つとき、1 つの送信の中で 1 種類でなければ拒否する。
@@ -311,6 +375,61 @@ class JsonlSender:
             raise MixedTenantError(f"input has records for {len(seen)} different organizations; refusing to send")
         if seen and not self._dry:
             self._tenant = next(iter(seen))
+
+    def _scan_starts(self, files: list[Path]) -> list[_Line]:
+        """全入力の未送信の範囲から、診断の開始の事象だけを先に拾う。
+
+        読み取りの 1 回は件数の上限で区切る。開始の事象が上限より後ろにあると、その run の呼び出しが、
+        範囲を知らせる事象より先に届く。開始の事象は少ないため、全入力を走査して先に送る。
+        """
+        found: list[_Line] = []
+        seen: set[str] = set()
+        for path in files:
+            key = str(path)
+            try:
+                size = path.stat().st_size
+            except OSError:
+                continue
+            offset = self._resume_offset(path, key, size)
+            with path.open("rb") as handle:
+                handle.seek(offset)
+                while len(found) < MAX_PRESEND_STARTS:
+                    chunk = handle.readline(MAX_LINE_BYTES + 1)
+                    if not chunk:
+                        break
+                    if not chunk.endswith(b"\n") or len(chunk) > MAX_LINE_BYTES:
+                        continue
+                    if b"agent.run.started" not in chunk:
+                        continue
+                    try:
+                        event = json.loads(chunk)
+                    except ValueError:
+                        continue
+                    if not isinstance(event, dict) or event.get("event_type") != RUN_START:
+                        continue
+                    event_id = str(event.get("event_id") or "")
+                    if event_id and event_id in seen:
+                        continue
+                    seen.add(event_id)
+                    found.append(_Line("", 0, event))
+        return found
+
+    def _presend_starts(self, files: list[Path], result: SendResult) -> bool:
+        """診断の開始の事象を、他の全ての事象より先に送る。止める失敗のときは False を返す。"""
+        starts = self._scan_starts(files)
+        if not starts:
+            return True
+        self._check_tenants(starts)
+        starts.sort(key=lambda line: _parse_time((line.event or {}).get("timestamp")) or 0.0)
+        for begin in range(0, len(starts), self._batch_size):
+            group = starts[begin : begin + self._batch_size]
+            if not self._send_with_split(group, result):
+                return False
+            for line in group:
+                event_id = str((line.event or {}).get("event_id") or "")
+                if line.done and event_id:
+                    self._pre_sent.add(event_id)
+        return True
 
     def _count(self, lines: list[_Line], result: SendResult) -> None:
         now = self._clock()
@@ -350,6 +469,9 @@ class JsonlSender:
             finally:
                 self._offsets = saved
                 self._dry = False
+            return result
+        self._pre_sent = set()
+        if not self._presend_starts(files, result):
             return result
         while True:
             lines = self._read_round(files, result)
