@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+import os
 from typing import Any
 
 # Import exporters package to register built-in exporters.
@@ -25,6 +26,19 @@ from senda_argus_hooks.integrations.openai_agents import OpenAIAgentsInstrumento
 
 _ACTIVE_INSTRUMENTORS: list[Any] = []
 _ACTIVE_RAG_INSTRUMENTATIONS: list[Any] = []
+
+
+RUN_ID_ENV = "SENDA_ARGUS_RUN_ID"
+MAX_RUN_ID_LENGTH = 128
+
+
+def _run_id_from_env() -> str | None:
+    value = os.environ.get(RUN_ID_ENV, "").strip()
+    if not value or len(value) > MAX_RUN_ID_LENGTH:
+        return None
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value):
+        return None
+    return value
 
 
 def register(
@@ -73,6 +87,10 @@ def register(
     By default this uses JSONL file exporter at ./senda-events.jsonl.
     Missing optional SDKs are ignored, so users can enable auto_instrument safely.
     """
+    # 診断や実行を複数のプロセスに分けて動かす利用者は、起動する側が環境変数で実行の識別子を渡す。
+    # 引数の明示が環境変数より優先される。値が空か長すぎるか制御文字を含むときは、未指定と同じに扱う。
+    if run_id is None:
+        run_id = _run_id_from_env()
     exporter_configs = exporters or [{"type": "jsonl", "path": "./senda-events.jsonl"}]
     exporter_instances = [create_exporter(cfg) for cfg in exporter_configs]
     cfg = RuntimeConfig(

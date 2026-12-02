@@ -432,6 +432,67 @@ def cmd_devin_collect(args) -> int:
         time.sleep(interval)
 
 
+def cmd_send_jsonl(args) -> int:
+    """フック SDK の事象の JSONL を読み、Argus の取り込みへ送る。変換はしない。"""
+    import hashlib
+    import os
+    import time
+    from pathlib import Path
+
+    from senda_argus_hooks.collectors.jsonl_sender import (
+        JsonlSender,
+        MixedTenantError,
+        normalize_endpoint,
+    )
+    from senda_argus_hooks.exporters.argus import ArgusExporter
+
+    endpoint = os.environ.get("SENDA_ARGUS_ENDPOINT", "").strip()
+    if not endpoint and not args.dry_run:
+        raise ValueError("SENDA_ARGUS_ENDPOINT is required")
+    exporter = ArgusExporter(
+        {
+            "endpoint": normalize_endpoint(endpoint) or "http://localhost:0",
+            "api_key": os.environ.get("SENDA_ARGUS_API_KEY", ""),
+            "timeout": int(os.environ.get("SENDA_ARGUS_TIMEOUT", "10") or 10),
+        }
+    )
+    inputs = [str(Path(p).resolve()) for p in args.paths]
+    key = hashlib.sha256("\n".join(sorted(inputs)).encode("utf-8")).hexdigest()[:16]
+    base = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state") / "senda-argus"
+    state = Path(args.state) if args.state else base / f"send-jsonl-{key}.json"
+    quarantine = Path(args.quarantine) if args.quarantine else state.with_suffix(".quarantine.jsonl")
+    sender = JsonlSender(
+        exporter.send_sync,
+        lambda: exporter.last_status,
+        state_path=state,
+        quarantine_path=quarantine,
+        batch_size=args.batch_size,
+    )
+    interval = max(1, int(args.interval))
+    while True:
+        try:
+            result = sender.run_once(inputs, dry_run=args.dry_run)
+        except MixedTenantError as exc:
+            print(f"error: {exc}", file=sys.stderr, flush=True)
+            return 2
+        summary = result.as_dict()
+        if args.dry_run:
+            summary["dry_run"] = True
+        if result.quarantined:
+            summary["quarantine_file"] = str(quarantine)
+        print(json.dumps(summary, ensure_ascii=False), flush=True)
+        if result.quarantined or result.failed:
+            print(
+                f"warning: quarantined={result.quarantined} failed={result.failed} "
+                f"last_http_status={exporter.last_status}",
+                file=sys.stderr,
+                flush=True,
+            )
+        if not args.follow or args.dry_run:
+            return 1 if (result.quarantined or result.failed) else 0
+        time.sleep(interval)
+
+
 def cmd_hook(args) -> int:
     """コーディングエージェントの hook の入口。製品の応答を標準出力へ書く。"""
     from senda_argus_hooks.integrations.coding_agent_hooks import main as hook_main
@@ -563,6 +624,19 @@ def build_parser() -> argparse.ArgumentParser:
         "--interval", type=int, default=60, help="Seconds between pulls"
     )
     devin_p.set_defaults(func=cmd_devin_collect)
+
+    send_p = sub.add_parser(
+        "send-jsonl",
+        help="Send Senda-Argus Hooks event JSONL files to Argus as they are, keeping the read position",
+    )
+    send_p.add_argument("paths", nargs="+", help="JSONL files or directories")
+    send_p.add_argument("--dry-run", action="store_true", help="Count the events and the actions; send nothing")
+    send_p.add_argument("--follow", action="store_true", help="Keep reading new lines at an interval")
+    send_p.add_argument("--interval", type=int, default=10, help="Seconds between reads with --follow")
+    send_p.add_argument("--batch-size", type=int, default=200)
+    send_p.add_argument("--state", help="Read position file")
+    send_p.add_argument("--quarantine", help="File for the lines the receiver rejected")
+    send_p.set_defaults(func=cmd_send_jsonl)
 
     hook_p = sub.add_parser(
         "hook", help="Run as a coding agent hook and return the Argus decision"

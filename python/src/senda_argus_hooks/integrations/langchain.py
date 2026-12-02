@@ -6,6 +6,7 @@ import functools
 import json
 import logging
 import time
+import urllib.parse
 from typing import Any
 
 from senda_argus_hooks.core.hashing import sha256_value
@@ -94,6 +95,8 @@ class SendaArgusCallbackHandler(_BaseCallbackHandler):
         self._prompt_semantic_hashes: dict[str, list[str]] = {}
         self._tool_types: dict[str, str] = {}
         self._requested_models: dict[str, str] = {}
+        # LLM の接続先のホスト名。Argus が宛先の方針を判定する入力で、接続先の URL から取る。
+        self._endpoint_hosts: dict[str, str] = {}
         self._retriever_meta: dict[str, dict[str, Any]] = {}
 
     def on_llm_start(self, serialized: dict[str, Any], prompts: list[str], **kwargs: Any) -> None:
@@ -103,6 +106,9 @@ class SendaArgusCallbackHandler(_BaseCallbackHandler):
         requested_model = _requested_model(serialized, kwargs)
         if requested_model:
             _remember(self._requested_models, run_id, requested_model)
+        endpoint_host = _endpoint_host(serialized, kwargs)
+        if endpoint_host:
+            _remember(self._endpoint_hosts, run_id, endpoint_host)
         payload = {"serialized": serialized, "prompts": prompts, "kwargs": _safe_kwargs(kwargs)}
         emit_event(
             "llm.request.started",
@@ -118,6 +124,9 @@ class SendaArgusCallbackHandler(_BaseCallbackHandler):
         requested_model = _requested_model(serialized, kwargs)
         if requested_model:
             _remember(self._requested_models, run_id, requested_model)
+        endpoint_host = _endpoint_host(serialized, kwargs)
+        if endpoint_host:
+            _remember(self._endpoint_hosts, run_id, endpoint_host)
         _sources = collect_instruction_sources({"messages": messages})
         line_hashes = system_prompt_line_digests(*_sources)
         if line_hashes:
@@ -141,6 +150,7 @@ class SendaArgusCallbackHandler(_BaseCallbackHandler):
         latency_ms = _latency_ms(self._starts.pop(run_id, None))
         messages_hash = self._messages_hashes.pop(run_id, None)
         requested_model = self._requested_models.pop(run_id, None)
+        endpoint_host = self._endpoint_hosts.pop(run_id, None)
         usage = _extract_llm_usage(response)
         payload = _safe_value(response)
         llm_data = _payload_or_hash("output", payload, self._capture_response())
@@ -152,6 +162,8 @@ class SendaArgusCallbackHandler(_BaseCallbackHandler):
         # 実モデルの両方を送出し、Argus 側でモデルすり替えを検知できるようにする。
         if requested_model:
             llm_data["model"] = requested_model
+        if endpoint_host:
+            llm_data["endpoint_host"] = endpoint_host
         response_model = _extract_response_model(response)
         if response_model:
             llm_data["response_model"] = response_model
@@ -182,10 +194,14 @@ class SendaArgusCallbackHandler(_BaseCallbackHandler):
         self._prompt_pair_hashes.pop(run_id, None)
         self._prompt_semantic_hashes.pop(run_id, None)
         self._requested_models.pop(run_id, None)
+        endpoint_host = self._endpoint_hosts.pop(run_id, None)
+        error_llm: dict[str, Any] = {"run_id": str(kwargs.get("run_id")) if kwargs.get("run_id") else None}
+        if endpoint_host:
+            error_llm["endpoint_host"] = endpoint_host
         emit_event(
             "llm.error",
             source={"component": "integration", "sdk": self.framework, "operation": "on_llm_error"},
-            data={"llm": {"run_id": str(kwargs.get("run_id")) if kwargs.get("run_id") else None}},
+            data={"llm": error_llm},
             status="error",
             latency_ms=latency_ms,
             error={"type": error.__class__.__name__, "message": str(error)},
@@ -434,6 +450,49 @@ def _requested_model(serialized: dict[str, Any] | None, kwargs: dict[str, Any]) 
         model = serialized_kwargs.get("model") or serialized_kwargs.get("model_name")
         if isinstance(model, str) and model.strip():
             return model
+    return None
+
+
+# LLM のクライアントが接続先の URL を持つ項目の名前。LangChain の各クライアントの設定名の和集合。
+_ENDPOINT_KEYS: tuple[str, ...] = (
+    "base_url",
+    "openai_api_base",
+    "api_base",
+    "azure_endpoint",
+    "endpoint",
+    "endpoint_url",
+    "anthropic_api_url",
+    "ollama_base_url",
+    "host",
+)
+
+
+def _endpoint_host(serialized: dict[str, Any] | None, kwargs: dict[str, Any]) -> str | None:
+    """LLM のクライアントの接続先 URL から、ホスト名だけを取り出す。
+
+    接続先は、実行時パラメータ (invocation_params)、シリアライズされた設定 (serialized の kwargs) の順で探す。
+    資格情報 (URL の利用者の情報) とパスとクエリは取り込まず、小文字のホスト名だけを返す。
+    ポートの違いで宛先を取り違えないよう、ポートも載せない。接続先が読めないときは None を返し、推測しない。
+    """
+    candidates: list[dict[str, Any]] = []
+    params = kwargs.get("invocation_params")
+    if isinstance(params, dict):
+        candidates.append(params)
+    ser_kwargs = (serialized or {}).get("kwargs")
+    if isinstance(ser_kwargs, dict):
+        candidates.append(ser_kwargs)
+    for source in candidates:
+        for key in _ENDPOINT_KEYS:
+            value = source.get(key)
+            if not isinstance(value, str) or not value.strip():
+                continue
+            raw = value.strip()
+            try:
+                host = urllib.parse.urlsplit(raw if "://" in raw else f"//{raw}").hostname
+            except ValueError:
+                host = None
+            if host:
+                return host.lower().rstrip(".")
     return None
 
 
