@@ -20,7 +20,13 @@ from senda_argus_hooks.core.instruction_files import (
 from senda_argus_hooks.core.precheck import ToolCallBlocked, check_tool_call, precheck_enabled
 from senda_argus_hooks.core.result_scan import arguments_scan_fields, result_scan_fields
 from senda_argus_hooks.core.runtime import emit_event, get_config
-from senda_argus_hooks.integrations.llamaindex import _retrieval_payload, _retrieval_result_payload
+from senda_argus_hooks.integrations.llamaindex import (
+    _acall_embedding_method_with_argus,
+    _call_embedding_method_with_argus,
+    _node_text,
+    _retrieval_payload,
+    _retrieval_result_payload,
+)
 
 try:  # Optional dependency. Unit tests use this module without LangChain installed.
     from langchain_core.callbacks import BaseCallbackHandler as _BaseCallbackHandler
@@ -60,12 +66,43 @@ def _structured_input(input_str: Any, kwargs: dict[str, Any]) -> Any:
     return input_str
 
 
-def _retriever_meta(serialized: Any, query: Any) -> dict[str, Any]:
-    """retriever の名前と問い合わせを、検索の事象の項目の形へ写す。"""
+# アプリが RunnableConfig の metadata に載せる、要求した利用者の所属。{区分の鍵: 値または値の一覧}。
+REQUESTER_METADATA_KEY = "argus_requester"
+
+
+def _retriever_meta(serialized: Any, query: Any, kwargs: dict[str, Any] | None = None) -> dict[str, Any]:
+    """retriever の名前と問い合わせを、検索の事象の項目の形へ写す。
+
+    最新の LangChain は serialized に None を渡す。その場合は、コールバックの name と metadata
+    (ls_retriever_name、ls_vector_store_provider) から決める。決められないときだけ unknown になる。
+    """
+    kwargs = kwargs or {}
+    metadata = kwargs.get("metadata")
+    metadata = metadata if isinstance(metadata, dict) else {}
     name = None
     if isinstance(serialized, dict):
         name = serialized.get("name") or (serialized.get("id") or [None])[-1]
-    return {"query": query, "retriever_name": name, "retriever_type": name}
+    name = name or metadata.get("ls_retriever_name") or kwargs.get("name")
+    meta: dict[str, Any] = {"query": query, "retriever_name": name, "retriever_type": name}
+    provider = metadata.get("ls_vector_store_provider")
+    if provider:
+        meta["vector_store"] = str(provider)
+    requester = metadata.get(REQUESTER_METADATA_KEY)
+    if isinstance(requester, dict):
+        meta["requester"] = requester
+    return meta
+
+
+def _rag_query_data(framework: str, meta: dict[str, Any]) -> dict[str, Any]:
+    """rag.query.* の項目。LlamaIndex の連携と同じ名前と形にし、検知側の規則を変えずに読ませる。"""
+    data = {
+        "framework": framework,
+        "query_engine": meta.get("retriever_name") or "unknown",
+        "query_hash": sha256_value(meta.get("query")),
+    }
+    if get_config().capture_arguments:
+        data["query"] = meta.get("query")
+    return data
 
 
 class SendaArgusCallbackHandler(_BaseCallbackHandler):
@@ -272,9 +309,15 @@ class SendaArgusCallbackHandler(_BaseCallbackHandler):
     def on_retriever_start(self, serialized: dict[str, Any], query: str, **kwargs: Any) -> None:
         run_id = _run_key(kwargs)
         _remember(self._starts, run_id, time.perf_counter())
-        meta = _retriever_meta(serialized, query)
+        meta = _retriever_meta(serialized, query, kwargs)
         _remember(self._retriever_meta, run_id, meta)
         payload = _retrieval_payload(self.framework, query, meta)
+        emit_event(
+            "rag.query.started",
+            source={"component": "integration", "sdk": self.framework, "operation": "on_retriever_start"},
+            data={"rag": _rag_query_data(self.framework, meta)},
+            status="start",
+        )
         emit_event(
             "retrieval.requested",
             source={"component": "integration", "sdk": self.framework, "operation": "on_retriever_start"},
@@ -296,6 +339,18 @@ class SendaArgusCallbackHandler(_BaseCallbackHandler):
             latency_ms=latency_ms,
             purpose_id=payload["purpose_id"],
         )
+        items = documents if isinstance(documents, (list, tuple)) else []
+        rag = _rag_query_data(self.framework, meta)
+        rag["result_hash"] = payload.get("result_hash")
+        rag["context_count"] = len(items)
+        rag["context_hash"] = sha256_value([_node_text(item) for item in items])
+        emit_event(
+            "rag.query.completed",
+            source={"component": "integration", "sdk": self.framework, "operation": "on_retriever_end"},
+            data={"rag": {k: v for k, v in rag.items() if v is not None}},
+            status="success",
+            latency_ms=latency_ms,
+        )
 
     def on_retriever_error(self, error: BaseException, **kwargs: Any) -> None:
         run_id = _run_key(kwargs)
@@ -310,6 +365,14 @@ class SendaArgusCallbackHandler(_BaseCallbackHandler):
             latency_ms=latency_ms,
             error={"type": error.__class__.__name__, "message": str(error)},
             purpose_id=payload["purpose_id"],
+        )
+        emit_event(
+            "rag.query.failed",
+            source={"component": "integration", "sdk": self.framework, "operation": "on_retriever_error"},
+            data={"rag": _rag_query_data(self.framework, meta)},
+            status="error",
+            latency_ms=latency_ms,
+            error={"type": error.__class__.__name__, "message": str(error)},
         )
 
     def on_tool_error(self, error: BaseException, **kwargs: Any) -> None:
@@ -551,3 +614,71 @@ def _tool_name(serialized: dict[str, Any] | None, kwargs: dict[str, Any]) -> str
 
 def _tool_type(serialized: dict[str, Any] | None, kwargs: dict[str, Any]) -> str:
     return str(kwargs.get("tool_type") or (serialized or {}).get("tool_type") or "function")
+
+
+class ArgusEmbeddings:
+    """LangChain の Embeddings を包み、埋め込みの呼び出しで embedding.requested と completed を送る。
+
+    LangChain の Embeddings はコールバックを持たず、ハンドラーだけでは埋め込みの呼び出しを捉えられない。
+    包んだオブジェクトを、元の Embeddings と同じに使える。元のオブジェクトは変えない。
+    """
+
+    def __init__(self, embeddings: Any, *, provider: str | None = None, model: str | None = None, framework: str = "langchain") -> None:
+        self._embeddings = embeddings
+        self._framework = framework
+        self._provider = provider
+        self._model = model or _embedding_model_name(embeddings)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._embeddings, name)
+
+    def _call(self, method: str, text: Any, count: int | None, *args: Any, **kwargs: Any) -> Any:
+        return _call_embedding_method_with_argus(
+            getattr(self._embeddings, method),
+            text,
+            *args,
+            framework=self._framework,
+            provider=self._provider,
+            model=self._model,
+            input_count=count,
+            operation=method,
+            **kwargs,
+        )
+
+    async def _acall(self, method: str, text: Any, count: int | None, *args: Any, **kwargs: Any) -> Any:
+        return await _acall_embedding_method_with_argus(
+            getattr(self._embeddings, method),
+            text,
+            *args,
+            framework=self._framework,
+            provider=self._provider,
+            model=self._model,
+            input_count=count,
+            operation=method,
+            **kwargs,
+        )
+
+    def embed_query(self, text: str, *args: Any, **kwargs: Any) -> Any:
+        return self._call("embed_query", text, 1, *args, **kwargs)
+
+    def embed_documents(self, texts: list[str], *args: Any, **kwargs: Any) -> Any:
+        return self._call("embed_documents", texts, len(texts), *args, **kwargs)
+
+    async def aembed_query(self, text: str, *args: Any, **kwargs: Any) -> Any:
+        return await self._acall("aembed_query", text, 1, *args, **kwargs)
+
+    async def aembed_documents(self, texts: list[str], *args: Any, **kwargs: Any) -> Any:
+        return await self._acall("aembed_documents", texts, len(texts), *args, **kwargs)
+
+
+def _embedding_model_name(embeddings: Any) -> str | None:
+    for attr in ("model", "model_name", "_model", "_model_name"):
+        value = getattr(embeddings, attr, None)
+        if value:
+            return str(value)
+    return embeddings.__class__.__name__
+
+
+def instrument_embeddings(embeddings: Any, *, provider: str | None = None, model: str | None = None) -> ArgusEmbeddings:
+    """LangChain の Embeddings を包んで返す。ベクトルストアへ渡す Embeddings を、この戻り値に置き換える。"""
+    return ArgusEmbeddings(embeddings, provider=provider, model=model)
