@@ -27,6 +27,9 @@ class RuntimeConfig:
     scan_input: bool = True
     # ツールの実行の前に Argus の判定を問い合わせ、拒否と承認待ちの呼び出しを止める。既定は無効。
     enforce_precheck: bool = False
+    # 文書のアクセス区分として読むメタデータの鍵 (例: department、acl、owner)。顧客が決める。空なら文書ごとの
+    # 区分を送らない。値は鍵と値の対のハッシュにして送り、原文は送らない。
+    access_label_keys: tuple[str, ...] = ()
     # 判定に接続できないときに通すか。
     precheck_fail_open: bool = True
     capture_hash: bool = True

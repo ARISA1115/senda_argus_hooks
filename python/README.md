@@ -384,6 +384,9 @@ Retrieval event data may include:
 * document ID hash
 * chunk ID hash
 * score min/max
+* per-document entries (`documents`): the document ID hash, the content hash and, when `access_label_keys` is set, the hashed access labels
+* `permission_filter` (LlamaIndex retrievers whose filters can be read)
+* `requester_groups` (hashed groups set with `requester_scope`)
 * `purpose_id`
 * latency
 * error details
@@ -400,6 +403,25 @@ Embedding event data may include:
 * vector count
 * vector hash
 * `purpose_id`
+
+#### Per-document signals and access labels
+
+`documents` carries one entry per retrieved document: `id` (hash of the document ID, then the `id` attribute, then `metadata["source"]`), `hash` (hash of the text) and `labels`. Raw text and raw metadata are never sent.
+
+Set `access_label_keys` (`register(access_label_keys=["department", "acl"])` or `SENDA_ARGUS_ACCESS_LABEL_KEYS=department,acl`) to the metadata keys your documents use for access control. Each value is sent as the hash of the key/value pair. Argus does not interpret the labels; it compares them with `requester_groups`.
+
+```python
+from senda_argus_hooks.integrations import requester_scope
+
+with requester_scope({"department": "sales"}):
+    retriever.retrieve(question)
+```
+
+With LangChain, put the same mapping in the run config: `config={"metadata": {"argus_requester": {"department": "sales"}}}`. The requester is a claim made by your application and is never used as a permission decision by Argus.
+
+#### LangChain
+
+`SendaArgusCallbackHandler` sends `rag.query.started` / `rag.query.completed` (with `context_count` and `context_hash`, same shape as LlamaIndex) next to `retrieval.*`. Newer LangChain versions pass `serialized=None`; the retriever name then comes from `metadata["ls_retriever_name"]` or the callback `name`. LangChain embeddings have no callbacks, so wrap them: `embeddings = instrument_embeddings(OpenAIEmbeddings())`.
 
 Raw retrieval queries and embedding inputs follow the same capture/redaction controls as tool arguments. Raw retrieved results follow `capture_result`. Hashes are emitted by default for correlation without storing full content.
 

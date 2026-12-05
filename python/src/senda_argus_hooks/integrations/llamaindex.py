@@ -14,6 +14,11 @@ from senda_argus_hooks.core.identity import (
     rag_data_source_profile,
 )
 from senda_argus_hooks.core.result_scan import retrieved_documents_scan_fields
+from senda_argus_hooks.core.retrieval_access import (
+    document_entries,
+    requester_groups,
+    retriever_permission_filter,
+)
 from senda_argus_hooks.core.runtime import emit_event, get_config
 
 
@@ -181,6 +186,7 @@ def instrument_rag(
                 *args,
                 framework=framework,
                 retriever_name=base_retriever_name,
+                permission_filter=retriever_permission_filter(retriever),
                 retriever_type=retriever_type,
                 index_name=index_name,
                 collection_name=collection_name,
@@ -203,6 +209,7 @@ def instrument_rag(
                 *args,
                 framework=framework,
                 retriever_name=base_retriever_name,
+                permission_filter=retriever_permission_filter(retriever),
                 retriever_type=retriever_type,
                 index_name=index_name,
                 collection_name=collection_name,
@@ -327,6 +334,7 @@ def _call_retriever_method_with_argus(
     source: str | None = None,
     source_url: str | None = None,
     source_type: str | None = None,
+    permission_filter: bool | None = None,
     operation: str = "retrieve",
     **kwargs: Any,
 ) -> Any:
@@ -341,6 +349,7 @@ def _call_retriever_method_with_argus(
         source=source,
         source_url=source_url,
         source_type=source_type,
+        permission_filter=permission_filter,
     )
     requested = _retrieval_payload(framework, query, meta)
     start = time.perf_counter()
@@ -391,6 +400,7 @@ async def _acall_retriever_method_with_argus(
     source: str | None = None,
     source_url: str | None = None,
     source_type: str | None = None,
+    permission_filter: bool | None = None,
     operation: str = "aretrieve",
     **kwargs: Any,
 ) -> Any:
@@ -411,6 +421,7 @@ async def _acall_retriever_method_with_argus(
         source=source,
         source_url=source_url,
         source_type=source_type,
+        permission_filter=permission_filter,
     )
     requested = _retrieval_payload(framework, query, meta)
     start = time.perf_counter()
@@ -671,6 +682,7 @@ def retrieve_with_argus(
         source=source,
         source_url=source_url,
         source_type=source_type,
+        permission_filter=retriever_permission_filter(retriever),
     )
     requested = _retrieval_payload(framework, query, meta)
     start = time.perf_counter()
@@ -735,6 +747,7 @@ async def aretrieve_with_argus(
         source=source,
         source_url=source_url,
         source_type=source_type,
+        permission_filter=retriever_permission_filter(retriever),
     )
     requested = _retrieval_payload(framework, query, meta)
     start = time.perf_counter()
@@ -998,6 +1011,7 @@ def _retrieval_payload(framework: str, query: Any, meta: dict[str, Any]) -> dict
         "purpose_source": "rag_data_source_hash",
         "purpose_profile": purpose_profile,
         "data_source_hash": source_hash,
+        "permission_filter": meta.get("permission_filter"),
     }
     if _capture_query():
         payload["query"] = _safe_value(query)
@@ -1021,6 +1035,7 @@ def _retrieval_result_payload(framework: str, results: Any, meta: dict[str, Any]
             "result_hash": sha256_value(results),
         }
     )
+    payload.update(_document_signal_fields(items, meta))
     if get_config().capture_result:
         payload["result"] = _safe_value(results)
     payload.update(_retrieved_text_scan_fields(items))
@@ -1229,6 +1244,46 @@ def _document_id(item: Any) -> str | None:
         for key in ("ref_doc_id", "doc_id", "document_id"):
             if metadata.get(key):
                 return str(metadata[key])
+    return None
+
+
+def _document_signal_fields(items: list[Any], meta: dict[str, Any]) -> dict[str, Any]:
+    """文書ごとの {id, hash, labels} と要求した利用者の集団。作れなければ省く。観測の失敗で検索を止めない。"""
+    try:
+        documents = document_entries(items, document_id=_stable_document_id, text_of=_node_text, node_of=_node)
+        groups = requester_groups(meta.get("requester"))
+    except Exception:  # noqa: BLE001 - 観測の失敗で計装対象の呼び出しを止めない
+        return {}
+    out: dict[str, Any] = {}
+    if documents:
+        out["documents"] = documents
+    if groups:
+        out["requester_groups"] = groups
+    return out
+
+
+def _stable_document_id(item: Any) -> str | None:
+    """文書ごとの変化を追うための識別子。取れる識別子を順に使い、無ければ出どころ (source) を使う。
+
+    LangChain の Document は id と metadata の source を持つ。LlamaIndex は ref_doc_id が付く。
+    本文のハッシュは識別子にしない。本文が変わると別の文書に見え、変化を追えなくなるため。
+    """
+    found = _document_id(item)
+    if found:
+        # 1 つの文書が複数のノード (chunk) に分かれると、本文のハッシュはノードごとに違う。文書の識別子だけを
+        # 載せると、同じ識別子に別のハッシュが付き、別のノードを引いただけで内容の変化に見える。ノードの
+        # 識別子も添えて、識別子とハッシュが同じ内容を指すようにする。
+        chunk = _chunk_id(item)
+        if chunk and chunk != found:
+            return f"{found}#{chunk}"
+        return found
+    node = _node(item)
+    value = node.get("id") if isinstance(node, dict) else getattr(node, "id", None)
+    if value:
+        return str(value)
+    metadata = node.get("metadata") if isinstance(node, dict) else getattr(node, "metadata", None)
+    if isinstance(metadata, dict) and metadata.get("source"):
+        return str(metadata["source"])
     return None
 
 
