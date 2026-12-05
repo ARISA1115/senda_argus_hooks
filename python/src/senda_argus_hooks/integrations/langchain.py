@@ -33,6 +33,11 @@ try:  # Optional dependency. Unit tests use this module without LangChain instal
 except Exception:  # noqa: BLE001  # pragma: no cover - 任意の依存の import 失敗は種類を問わず未導入として扱う
     _BaseCallbackHandler = object
 
+try:  # Optional dependency. 包んだ Embeddings が isinstance で LangChain の Embeddings と判定されるようにする。
+    from langchain_core.embeddings import Embeddings as _EmbeddingsBase
+except Exception:  # noqa: BLE001 - 任意の依存。無くても読み込めるようにする
+    _EmbeddingsBase = object
+
 
 # 呼び出しごとに積む控えの上限。鍵は呼び出し側が決める値で、終了も失敗も呼ばれずに打ち切られる
 # 経路がある。上限が無いと、その打ち切りが続くだけで控えが際限なく伸びる。
@@ -616,11 +621,12 @@ def _tool_type(serialized: dict[str, Any] | None, kwargs: dict[str, Any]) -> str
     return str(kwargs.get("tool_type") or (serialized or {}).get("tool_type") or "function")
 
 
-class ArgusEmbeddings:
+class ArgusEmbeddings(_EmbeddingsBase):
     """LangChain の Embeddings を包み、埋め込みの呼び出しで embedding.requested と completed を送る。
 
     LangChain の Embeddings はコールバックを持たず、ハンドラーだけでは埋め込みの呼び出しを捉えられない。
-    包んだオブジェクトを、元の Embeddings と同じに使える。元のオブジェクトは変えない。
+    包んだオブジェクトを、元の Embeddings と同じに使える。LangChain が入っている環境では Embeddings を継ぐため、
+    ベクトルストアが行う isinstance の判定にも通る。元のオブジェクトは変えない。
     """
 
     def __init__(self, embeddings: Any, *, provider: str | None = None, model: str | None = None, framework: str = "langchain") -> None:

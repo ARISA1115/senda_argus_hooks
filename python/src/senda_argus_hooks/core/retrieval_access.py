@@ -10,8 +10,9 @@ Argus は、申告された集団と文書の区分の食い違いを記録と�
 from __future__ import annotations
 
 import contextlib
+from collections.abc import Iterator, Mapping
 from contextvars import ContextVar
-from typing import Any, Iterator, Mapping
+from typing import Any
 
 from senda_argus_hooks.core.hashing import sha256_value
 from senda_argus_hooks.core.runtime import get_config

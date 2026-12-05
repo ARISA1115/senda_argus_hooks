@@ -17,6 +17,10 @@ def _events(path: Path):
     return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
 
 
+def _first(events, event_type):
+    return next(e for e in events if e["event_type"] == event_type)
+
+
 class Doc:
     """LangChain の Document と同じ形。id と metadata と page_content を持ち、スコアは持たない。"""
 
@@ -63,7 +67,7 @@ def _session(tmp_path, **kwargs):
 def test_completed_carries_one_entry_per_document(tmp_path):
     with _session(tmp_path, access_label_keys=["department"]) as out:
         retrieve_with_argus(PlainRetriever(), "q", framework="langchain")
-    done = [e for e in _events(out) if e["event_type"] == "retrieval.completed"][0]
+    done = _first(_events(out), "retrieval.completed")
     docs = done["data"]["retrieval"]["documents"]
     assert docs == [{"id": sha256_value("d1"), "hash": sha256_value("alpha")}]
 
@@ -71,7 +75,7 @@ def test_completed_carries_one_entry_per_document(tmp_path):
 def test_labels_are_hashed_pairs_of_the_configured_keys_only(tmp_path):
     with _session(tmp_path, access_label_keys=["department"]) as out:
         retrieve_with_argus(FilteredRetriever(Filters([1])), "q", framework="langchain")
-    done = [e for e in _events(out) if e["event_type"] == "retrieval.completed"][0]
+    done = _first(_events(out), "retrieval.completed")
     doc = done["data"]["retrieval"]["documents"][0]
     assert doc["labels"] == [access_label("department", "finance")]
     assert "finance" not in json.dumps(done)
@@ -80,17 +84,17 @@ def test_labels_are_hashed_pairs_of_the_configured_keys_only(tmp_path):
 def test_no_labels_when_no_key_is_configured(tmp_path):
     with _session(tmp_path) as out:
         retrieve_with_argus(FilteredRetriever(Filters([1])), "q", framework="langchain")
-    done = [e for e in _events(out) if e["event_type"] == "retrieval.completed"][0]
+    done = _first(_events(out), "retrieval.completed")
     assert "labels" not in done["data"]["retrieval"]["documents"][0]
 
 
 def test_requester_groups_come_from_the_scope_and_match_label_hashes(tmp_path):
-    with _session(tmp_path, access_label_keys=["department"]) as out:
-        with requester_scope({"department": "sales"}):
-            retrieve_with_argus(
-                FilteredRetriever(Filters([1])), "q", framework="langchain"
-            )
-    done = [e for e in _events(out) if e["event_type"] == "retrieval.completed"][0]
+    with (
+        _session(tmp_path, access_label_keys=["department"]) as out,
+        requester_scope({"department": "sales"}),
+    ):
+        retrieve_with_argus(FilteredRetriever(Filters([1])), "q", framework="langchain")
+    done = _first(_events(out), "retrieval.completed")
     assert done["data"]["retrieval"]["requester_groups"] == [
         access_label("department", "sales")
     ]
@@ -99,7 +103,7 @@ def test_requester_groups_come_from_the_scope_and_match_label_hashes(tmp_path):
 def test_no_requester_groups_without_a_scope(tmp_path):
     with _session(tmp_path) as out:
         retrieve_with_argus(PlainRetriever(), "q", framework="langchain")
-    done = [e for e in _events(out) if e["event_type"] == "retrieval.completed"][0]
+    done = _first(_events(out), "retrieval.completed")
     assert "requester_groups" not in done["data"]["retrieval"]
 
 
@@ -189,7 +193,7 @@ def test_langchain_requester_from_runnable_config_metadata(tmp_path):
         handler.on_retriever_end(
             [Doc("d1", "alpha", department="finance")], run_id="r1"
         )
-    done = [e for e in _events(out) if e["event_type"] == "retrieval.completed"][0][
+    done = _first(_events(out), "retrieval.completed")[
         "data"
     ]["retrieval"]
     assert done["requester_groups"] == [access_label("department", "sales")]
@@ -222,3 +226,56 @@ def test_wrapped_embeddings_send_embedding_events_and_keep_behavior(tmp_path):
     assert requested[0]["data"]["embedding"]["input_hash"] == sha256_value("q")
     assert requested[0]["data"]["embedding"]["model"] == "fake-embed"
     assert len([e for e in events if e["event_type"] == "embedding.completed"]) == 3
+
+
+class ChunkNode:
+    """LlamaIndex のノードと同じ形。1 つの文書が複数のノードに分かれ、ref_doc_id は共通になる。"""
+
+    def __init__(self, node_id, ref_doc_id, text):
+        self.node_id = node_id
+        self.ref_doc_id = ref_doc_id
+        self.text = text
+        self.metadata = {}
+
+
+class ChunkRetriever:
+    name = "chunks"
+
+    def __init__(self, nodes):
+        self._nodes = nodes
+
+    def retrieve(self, query):
+        return list(self._nodes)
+
+
+def test_chunks_of_one_document_get_distinct_ids_that_match_their_hash(tmp_path):
+    nodes = [ChunkNode("n1", "doc", "first part"), ChunkNode("n2", "doc", "second part")]
+    with _session(tmp_path) as out:
+        retrieve_with_argus(ChunkRetriever(nodes), "q", framework="llamaindex")
+    done = _first(_events(out), "retrieval.completed")
+    docs = done["data"]["retrieval"]["documents"]
+    assert len({d["id"] for d in docs}) == 2
+    assert docs[0]["id"] == sha256_value("doc#n1")
+    assert docs[0]["hash"] == sha256_value("first part")
+
+
+def test_the_same_chunk_keeps_its_id_when_another_chunk_is_retrieved(tmp_path):
+    first = [ChunkNode("n1", "doc", "first part")]
+    second = [ChunkNode("n2", "doc", "second part"), ChunkNode("n1", "doc", "first part")]
+    with _session(tmp_path) as out:
+        retrieve_with_argus(ChunkRetriever(first), "q1", framework="llamaindex")
+        retrieve_with_argus(ChunkRetriever(second), "q2", framework="llamaindex")
+    dones = [e for e in _events(out) if e["event_type"] == "retrieval.completed"]
+    by_id = {}
+    for event in dones:
+        for d in event["data"]["retrieval"]["documents"]:
+            by_id.setdefault(d["id"], set()).add(d["hash"])
+    assert all(len(hashes) == 1 for hashes in by_id.values())
+
+
+def test_wrapped_embeddings_pass_the_langchain_embeddings_isinstance_check():
+    import pytest
+
+    embeddings_module = pytest.importorskip("langchain_core.embeddings")
+    wrapped = instrument_embeddings(FakeEmbeddings())
+    assert isinstance(wrapped, embeddings_module.Embeddings)

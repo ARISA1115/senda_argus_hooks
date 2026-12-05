@@ -1270,6 +1270,12 @@ def _stable_document_id(item: Any) -> str | None:
     """
     found = _document_id(item)
     if found:
+        # 1 つの文書が複数のノード (chunk) に分かれると、本文のハッシュはノードごとに違う。文書の識別子だけを
+        # 載せると、同じ識別子に別のハッシュが付き、別のノードを引いただけで内容の変化に見える。ノードの
+        # 識別子も添えて、識別子とハッシュが同じ内容を指すようにする。
+        chunk = _chunk_id(item)
+        if chunk and chunk != found:
+            return f"{found}#{chunk}"
         return found
     node = _node(item)
     value = node.get("id") if isinstance(node, dict) else getattr(node, "id", None)
