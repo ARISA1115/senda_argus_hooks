@@ -147,6 +147,50 @@ def test_a_rejected_key_blocks_even_when_fail_open(tmp_path):
     assert caught.value.decision == "rejected"
 
 
+def _rate_limited_server():
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):  # noqa: N802
+            self.send_response(429)
+            self.send_header("Retry-After", "60")
+            self.end_headers()
+
+        def log_message(self, *args):
+            pass
+
+    httpd = HTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    return httpd
+
+
+def test_a_rate_limited_check_is_unavailable_and_passes_when_fail_open(tmp_path):
+    httpd = _rate_limited_server()
+    _register(tmp_path, f"http://127.0.0.1:{httpd.server_port}", enforce_precheck=True)
+    try:
+        check_tool_call("run", {})
+    finally:
+        shutdown()
+        httpd.shutdown()
+        configure_precheck(None)
+
+
+def test_a_rate_limited_check_blocks_as_unavailable_when_fail_closed(tmp_path):
+    httpd = _rate_limited_server()
+    _register(
+        tmp_path,
+        f"http://127.0.0.1:{httpd.server_port}",
+        enforce_precheck=True,
+        precheck_fail_open=False,
+    )
+    try:
+        with pytest.raises(ToolCallBlocked) as caught:
+            check_tool_call("run", {})
+    finally:
+        shutdown()
+        httpd.shutdown()
+        configure_precheck(None)
+    assert caught.value.decision == "unavailable"
+
+
 def test_a_handler_made_before_register_follows_the_setting(tmp_path, server):
     _register(tmp_path, server["url"], enforce_precheck=False)
     handler = SendaArgusCallbackHandler()

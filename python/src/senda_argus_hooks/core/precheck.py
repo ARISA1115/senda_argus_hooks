@@ -133,7 +133,9 @@ def check_tool_call(tool_name: str | None, arguments: Any, *, mcp_server: str | 
             raise ValueError("unknown decision")
     except urllib.error.HTTPError as exc:
         # 4xx は判定の拒否で、接続の問題ではない。失効した鍵や端末の検証の失敗で実行させない。
-        if exc.code < 500:
+        # 429 は流量の制限で、判定ではない。待てば解消するため、判定できない状態として扱い、
+        # precheck_fail_open に従う。ここで止めると、IP ごとの流量の制限に当たっただけで全ての実行が止まる。
+        if exc.code < 500 and exc.code != 429:
             raise ToolCallBlocked("rejected", f"the check returned {exc.code}", name) from exc
         _fail_open(name, exc)
         return

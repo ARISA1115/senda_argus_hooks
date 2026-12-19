@@ -98,6 +98,32 @@ test("a rejected report is not sent again", async () => {
   assert.deepEqual(exporter.discardWindows, []);
 });
 
+test("a rate limited report is kept and sent again", async () => {
+  const captured: string[] = [];
+  let ingests = 0;
+  let reports = 0;
+  (globalThis as any).fetch = async (url: string) => {
+    captured.push(url);
+    if (url.endsWith("/v1/hooks/discards")) {
+      reports += 1;
+      return reports === 1 ? { ok: false, status: 429 } : { ok: true, status: 200 };
+    }
+    ingests += 1;
+    if (ingests === 1) throw new Error("connection refused");
+    return { ok: true, status: 200 };
+  };
+  const exporter = new ArgusExporter("http://argus.example", "key");
+  exporter.emit(event("a", 0));
+  await exporter.flush();
+  exporter.emit(event("b", 10));
+  await exporter.flush();
+  assert.deepEqual(exporter.discardWindows, [{ from: BASE, to: BASE, count: 1 }]);
+  exporter.emit(event("c", 20));
+  await exporter.flush();
+  assert.equal(captured.filter((u) => u.endsWith("/v1/hooks/discards")).length, 2);
+  assert.deepEqual(exporter.discardWindows, []);
+});
+
 test("a window count over the receiver limit is clipped, not dropped", async () => {
   const captured = stubFetch(0);
   const exporter = new ArgusExporter("http://argus.example", "key");
