@@ -166,8 +166,9 @@ export class ArgusExporter implements Exporter {
         body,
         signal: controller.signal,
       });
-      // 4xx は送り直しても同じ拒否になるので、届いたものとして戻さない。
-      delivered = res.ok || (res.status >= 400 && res.status < 500);
+      // 4xx は送り直しても同じ拒否になるので、届いたものとして戻さない。429 と 408 は
+      // 流量の制限と時間切れで、後で通る。戻して次の送信で報告し直す。
+      delivered = res.ok || (res.status >= 400 && res.status < 500 && res.status !== 429 && res.status !== 408);
     } catch {
       delivered = false;
     } finally {
