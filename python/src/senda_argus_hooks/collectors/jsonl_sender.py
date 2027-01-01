@@ -21,6 +21,7 @@
 - 400 で拒否されたバッチは、半分に分けて送り直し、拒否される 1 行を特定して隔離のファイルへ移す。位置は進める
 - 400 以外の失敗 (接続の失敗、5xx) は、位置を進めずに止める。次の周期で同じ範囲から送り直す
 - 壊れた行 (JSON でない、オブジェクトでない、1 行が上限を超える) は、読み取りの時点で隔離する
+- run_id が空でない文字列でない行は、読み取りの時点で隔離する。受け取り側は、その行を保存せずに 2xx を返す
 
 秘匿:
 
@@ -43,7 +44,11 @@ from typing import Any, Final
 
 logger = logging.getLogger("senda_argus_hooks.collectors.jsonl_sender")
 
-BATCH_SIZE: Final[int] = 200
+# 1 回の送信に入れる件数の既定値。受け取り側は、応答の前に事象を 1 件ずつ評価する。件数が多いと
+# 応答が送信の待ち時間を超え、受け取り側が保存を終えていても、送信は失敗として終わる。
+BATCH_SIZE: Final[int] = 50
+# 送信 1 回の応答を待つ秒数の既定値。フックが 1 件を送るときの 10 秒は、複数の事象を 1 回で送る評価には短い。
+SEND_TIMEOUT_SECONDS: Final[int] = 60
 # 位置までの先頭の fingerprint に使うバイト数。置き換えられたファイルを見分ける。
 HEAD_BYTES: Final[int] = 256
 # 読み取りの前に、全入力から先に拾って送る診断の開始の事象の上限。
@@ -97,6 +102,14 @@ class SendResult:
 INGEST_PATH: Final[str] = "/v1/agent-runs/ingest"
 
 
+def send_timeout_seconds(raw: str | None) -> int:
+    """送信 1 回の応答を待つ秒数。環境変数が空なら既定値を返し、1 より小さい数は 1 にする。"""
+    text = (raw or "").strip()
+    if not text:
+        return SEND_TIMEOUT_SECONDS
+    return max(1, int(text))
+
+
 def normalize_endpoint(value: str) -> str:
     """送り先の URL を、取り込みの経路を含まない基底の URL にする。
 
@@ -104,6 +117,12 @@ def normalize_endpoint(value: str) -> str:
     """
     text = value.strip().rstrip("/")
     return text.removesuffix(INGEST_PATH).rstrip("/")
+
+
+def _has_run_id(event: dict[str, Any]) -> bool:
+    """受け取り側が保存する事象かどうか。run_id が空でない文字列のときだけ保存される。"""
+    run_id = event.get("run_id")
+    return isinstance(run_id, str) and bool(run_id)
 
 
 def _parse_time(value: Any) -> float | None:
@@ -307,6 +326,13 @@ class JsonlSender:
                         result.quarantined += 1
                         lines.append(_Line(key, position, None, True))
                         continue
+                    if not _has_run_id(event):
+                        # 受け取り側は、run_id の無い事象を保存せずに 2xx を返す。送信済みとして数えると、
+                        # 保存されなかったことが出力に現れない。
+                        self._quarantine(text, "no_run_id")
+                        result.quarantined += 1
+                        lines.append(_Line(key, position, None, True))
+                        continue
                     done = str(event.get("event_id") or "") in self._pre_sent
                     lines.append(_Line(key, position, event, done))
         return lines
@@ -407,6 +433,8 @@ class JsonlSender:
                         continue
                     if not isinstance(event, dict) or event.get("event_type") != RUN_START:
                         continue
+                    if not _has_run_id(event):
+                        continue  # 読み取りの時点で隔離する
                     event_id = str(event.get("event_id") or "")
                     if event_id and event_id in seen:
                         continue

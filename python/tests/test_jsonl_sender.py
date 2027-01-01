@@ -6,10 +6,13 @@ from pathlib import Path
 import pytest
 
 from senda_argus_hooks.collectors.jsonl_sender import (
+    BATCH_SIZE,
     MAX_LINE_BYTES,
+    SEND_TIMEOUT_SECONDS,
     JsonlSender,
     MixedTenantError,
     normalize_endpoint,
+    send_timeout_seconds,
 )
 
 
@@ -114,6 +117,44 @@ def test_broken_lines_are_isolated_and_the_position_passes_them(tmp_path):
     reasons = sorted(json.loads(line)["reason"] for line in (tmp_path / "q.jsonl").read_text().splitlines())
     assert reasons == ["line_too_long", "not_a_json_object", "not_a_json_object"]
     assert sender(tmp_path, rx).run_once([src]).read == 0
+
+
+@pytest.mark.parametrize("run_id", ["missing", None, "", 7, {"a": 1}, ["r"]])
+def test_a_line_without_a_run_id_is_isolated_and_the_rest_is_sent(tmp_path, run_id):
+    src = tmp_path / "a.jsonl"
+    odd = ev(2)
+    if run_id == "missing":
+        odd.pop("run_id")
+    else:
+        odd["run_id"] = run_id
+    write(src, [ev(1), odd, ev(3)])
+    rx = Receiver()
+    result = sender(tmp_path, rx).run_once([src])
+    assert result.quarantined == 1 and result.sent == 2 and rx.ids() == ["e1", "e3"]
+    isolated = [json.loads(line) for line in (tmp_path / "q.jsonl").read_text().splitlines()]
+    assert [item["reason"] for item in isolated] == ["no_run_id"]
+    assert sender(tmp_path, rx).run_once([src]).read == 0
+
+
+def test_a_start_without_a_run_id_is_isolated_once_and_not_sent(tmp_path):
+    src = tmp_path / "a.jsonl"
+    start = ev(1, event_type="agent.run.started")
+    start.pop("run_id")
+    write(src, [start, ev(2)])
+    rx = Receiver()
+    result = sender(tmp_path, rx).run_once([src])
+    assert result.quarantined == 1 and rx.ids() == ["e2"]
+
+
+def test_a_dry_run_counts_a_line_without_a_run_id_and_writes_no_quarantine(tmp_path):
+    src = tmp_path / "a.jsonl"
+    odd = ev(2)
+    odd.pop("run_id")
+    write(src, [ev(1), odd])
+    rx = Receiver()
+    result = sender(tmp_path, rx).run_once([src], dry_run=True)
+    assert result.quarantined == 1 and result.read == 1 and rx.calls == 0
+    assert not (tmp_path / "q.jsonl").exists()
 
 
 def test_a_line_being_written_is_read_only_after_it_is_complete(tmp_path):
@@ -283,3 +324,78 @@ def test_a_state_file_from_the_older_format_is_still_read(tmp_path):
     (tmp_path / "state.json").write_text(json.dumps({"offsets": {str(src.resolve()): src.stat().st_size}}), encoding="utf-8")
     rx = Receiver()
     assert sender(tmp_path, rx).run_once([src]).sent == 0
+
+
+def test_the_send_timeout_is_sixty_seconds_when_the_variable_is_unset_or_blank():
+    assert SEND_TIMEOUT_SECONDS == 60
+    assert send_timeout_seconds(None) == 60
+    assert send_timeout_seconds("") == 60
+    assert send_timeout_seconds("   ") == 60
+
+
+def test_the_send_timeout_follows_the_variable_and_never_goes_below_one_second():
+    assert send_timeout_seconds("15") == 15
+    assert send_timeout_seconds(" 120 ") == 120
+    assert send_timeout_seconds("0") == 1
+    assert send_timeout_seconds("-5") == 1
+
+
+def test_a_send_timeout_that_is_not_a_number_is_an_error():
+    with pytest.raises(ValueError):
+        send_timeout_seconds("soon")
+
+
+def test_the_send_command_uses_the_default_batch_size_and_accepts_another():
+    from senda_argus_hooks.cli.main import build_parser
+
+    assert BATCH_SIZE == 50
+    assert build_parser().parse_args(["send-jsonl", "a.jsonl"]).batch_size == 50
+    assert build_parser().parse_args(["send-jsonl", "--batch-size", "10", "a.jsonl"]).batch_size == 10
+
+
+class _Exporter:
+    """送信の部品の模擬。受け取った設定と、1 回の送信に入った件数を残す。"""
+
+    configs: list[dict] = []
+    groups: list[int] = []
+
+    def __init__(self, config):
+        type(self).configs.append(dict(config))
+        self.last_status = 200
+
+    def send_sync(self, events):
+        type(self).groups.append(len(events))
+        return True
+
+
+@pytest.fixture()
+def exporter(monkeypatch):
+    from senda_argus_hooks.exporters import argus
+
+    _Exporter.configs = []
+    _Exporter.groups = []
+    monkeypatch.setattr(argus, "ArgusExporter", _Exporter)
+    monkeypatch.setenv("SENDA_ARGUS_ENDPOINT", "http://receiver.invalid")
+    monkeypatch.delenv("SENDA_ARGUS_TIMEOUT", raising=False)
+    return _Exporter
+
+
+def _run_send(tmp_path, *extra):
+    from senda_argus_hooks.cli.main import main
+
+    src = tmp_path / "a.jsonl"
+    write(src, [ev(i) for i in range(120)])
+    return main(["send-jsonl", "--state", str(tmp_path / "s.json"), *extra, str(src)])
+
+
+def test_the_send_command_waits_sixty_seconds_and_sends_fifty_events_per_request(tmp_path, exporter):
+    assert _run_send(tmp_path) == 0
+    assert exporter.configs[0]["timeout"] == 60
+    assert exporter.groups == [50, 50, 20]
+
+
+def test_the_send_command_takes_the_timeout_from_the_variable(tmp_path, exporter, monkeypatch):
+    monkeypatch.setenv("SENDA_ARGUS_TIMEOUT", "25")
+    assert _run_send(tmp_path, "--batch-size", "100") == 0
+    assert exporter.configs[0]["timeout"] == 25
+    assert exporter.groups == [100, 20]
