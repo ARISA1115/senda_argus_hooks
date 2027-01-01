@@ -44,7 +44,11 @@ from typing import Any, Final
 
 logger = logging.getLogger("senda_argus_hooks.collectors.jsonl_sender")
 
-BATCH_SIZE: Final[int] = 200
+# 1 回の送信に入れる件数の既定値。受け取り側は、応答の前に事象を 1 件ずつ評価する。件数が多いと
+# 応答が送信の待ち時間を超え、受け取り側が保存を終えていても、送信は失敗として終わる。
+BATCH_SIZE: Final[int] = 50
+# 送信 1 回の応答を待つ秒数の既定値。フックが 1 件を送るときの 10 秒は、複数の事象を 1 回で送る評価には短い。
+SEND_TIMEOUT_SECONDS: Final[int] = 60
 # 位置までの先頭の fingerprint に使うバイト数。置き換えられたファイルを見分ける。
 HEAD_BYTES: Final[int] = 256
 # 読み取りの前に、全入力から先に拾って送る診断の開始の事象の上限。
@@ -96,6 +100,14 @@ class SendResult:
 
 
 INGEST_PATH: Final[str] = "/v1/agent-runs/ingest"
+
+
+def send_timeout_seconds(raw: str | None) -> int:
+    """送信 1 回の応答を待つ秒数。環境変数が空なら既定値を返し、1 より小さい数は 1 にする。"""
+    text = (raw or "").strip()
+    if not text:
+        return SEND_TIMEOUT_SECONDS
+    return max(1, int(text))
 
 
 def normalize_endpoint(value: str) -> str:

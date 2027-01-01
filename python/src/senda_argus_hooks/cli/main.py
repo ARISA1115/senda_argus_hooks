@@ -443,6 +443,7 @@ def cmd_send_jsonl(args) -> int:
         JsonlSender,
         MixedTenantError,
         normalize_endpoint,
+        send_timeout_seconds,
     )
     from senda_argus_hooks.exporters.argus import ArgusExporter
 
@@ -453,7 +454,7 @@ def cmd_send_jsonl(args) -> int:
         {
             "endpoint": normalize_endpoint(endpoint) or "http://localhost:0",
             "api_key": os.environ.get("SENDA_ARGUS_API_KEY", ""),
-            "timeout": int(os.environ.get("SENDA_ARGUS_TIMEOUT", "10") or 10),
+            "timeout": send_timeout_seconds(os.environ.get("SENDA_ARGUS_TIMEOUT")),
         }
     )
     inputs = [str(Path(p).resolve()) for p in args.paths]
@@ -536,6 +537,7 @@ def cmd_scan_endpoint(args) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
+    from senda_argus_hooks.collectors.jsonl_sender import BATCH_SIZE
     from senda_argus_hooks.integrations.coding_agent_hooks import (
         PRODUCTS as HOOK_PRODUCTS,
     )
@@ -633,7 +635,13 @@ def build_parser() -> argparse.ArgumentParser:
     send_p.add_argument("--dry-run", action="store_true", help="Count the events and the actions; send nothing")
     send_p.add_argument("--follow", action="store_true", help="Keep reading new lines at an interval")
     send_p.add_argument("--interval", type=int, default=10, help="Seconds between reads with --follow")
-    send_p.add_argument("--batch-size", type=int, default=200)
+    send_p.add_argument(
+        "--batch-size",
+        type=int,
+        default=BATCH_SIZE,
+        help="Events per request. The receiver evaluates every event before it answers, so a large "
+        "batch can outlast SENDA_ARGUS_TIMEOUT (default 60 seconds for this command)",
+    )
     send_p.add_argument("--state", help="Read position file")
     send_p.add_argument("--quarantine", help="File for the lines the receiver rejected")
     send_p.set_defaults(func=cmd_send_jsonl)

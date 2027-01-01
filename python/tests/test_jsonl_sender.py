@@ -6,10 +6,13 @@ from pathlib import Path
 import pytest
 
 from senda_argus_hooks.collectors.jsonl_sender import (
+    BATCH_SIZE,
     MAX_LINE_BYTES,
+    SEND_TIMEOUT_SECONDS,
     JsonlSender,
     MixedTenantError,
     normalize_endpoint,
+    send_timeout_seconds,
 )
 
 
@@ -321,3 +324,78 @@ def test_a_state_file_from_the_older_format_is_still_read(tmp_path):
     (tmp_path / "state.json").write_text(json.dumps({"offsets": {str(src.resolve()): src.stat().st_size}}), encoding="utf-8")
     rx = Receiver()
     assert sender(tmp_path, rx).run_once([src]).sent == 0
+
+
+def test_the_send_timeout_is_sixty_seconds_when_the_variable_is_unset_or_blank():
+    assert SEND_TIMEOUT_SECONDS == 60
+    assert send_timeout_seconds(None) == 60
+    assert send_timeout_seconds("") == 60
+    assert send_timeout_seconds("   ") == 60
+
+
+def test_the_send_timeout_follows_the_variable_and_never_goes_below_one_second():
+    assert send_timeout_seconds("15") == 15
+    assert send_timeout_seconds(" 120 ") == 120
+    assert send_timeout_seconds("0") == 1
+    assert send_timeout_seconds("-5") == 1
+
+
+def test_a_send_timeout_that_is_not_a_number_is_an_error():
+    with pytest.raises(ValueError):
+        send_timeout_seconds("soon")
+
+
+def test_the_send_command_uses_the_default_batch_size_and_accepts_another():
+    from senda_argus_hooks.cli.main import build_parser
+
+    assert BATCH_SIZE == 50
+    assert build_parser().parse_args(["send-jsonl", "a.jsonl"]).batch_size == 50
+    assert build_parser().parse_args(["send-jsonl", "--batch-size", "10", "a.jsonl"]).batch_size == 10
+
+
+class _Exporter:
+    """送信の部品の模擬。受け取った設定と、1 回の送信に入った件数を残す。"""
+
+    configs: list[dict] = []
+    groups: list[int] = []
+
+    def __init__(self, config):
+        type(self).configs.append(dict(config))
+        self.last_status = 200
+
+    def send_sync(self, events):
+        type(self).groups.append(len(events))
+        return True
+
+
+@pytest.fixture()
+def exporter(monkeypatch):
+    from senda_argus_hooks.exporters import argus
+
+    _Exporter.configs = []
+    _Exporter.groups = []
+    monkeypatch.setattr(argus, "ArgusExporter", _Exporter)
+    monkeypatch.setenv("SENDA_ARGUS_ENDPOINT", "http://receiver.invalid")
+    monkeypatch.delenv("SENDA_ARGUS_TIMEOUT", raising=False)
+    return _Exporter
+
+
+def _run_send(tmp_path, *extra):
+    from senda_argus_hooks.cli.main import main
+
+    src = tmp_path / "a.jsonl"
+    write(src, [ev(i) for i in range(120)])
+    return main(["send-jsonl", "--state", str(tmp_path / "s.json"), *extra, str(src)])
+
+
+def test_the_send_command_waits_sixty_seconds_and_sends_fifty_events_per_request(tmp_path, exporter):
+    assert _run_send(tmp_path) == 0
+    assert exporter.configs[0]["timeout"] == 60
+    assert exporter.groups == [50, 50, 20]
+
+
+def test_the_send_command_takes_the_timeout_from_the_variable(tmp_path, exporter, monkeypatch):
+    monkeypatch.setenv("SENDA_ARGUS_TIMEOUT", "25")
+    assert _run_send(tmp_path, "--batch-size", "100") == 0
+    assert exporter.configs[0]["timeout"] == 25
+    assert exporter.groups == [100, 20]
