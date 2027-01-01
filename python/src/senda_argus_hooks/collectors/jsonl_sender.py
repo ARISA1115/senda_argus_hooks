@@ -21,6 +21,7 @@
 - 400 で拒否されたバッチは、半分に分けて送り直し、拒否される 1 行を特定して隔離のファイルへ移す。位置は進める
 - 400 以外の失敗 (接続の失敗、5xx) は、位置を進めずに止める。次の周期で同じ範囲から送り直す
 - 壊れた行 (JSON でない、オブジェクトでない、1 行が上限を超える) は、読み取りの時点で隔離する
+- run_id が空でない文字列でない行は、読み取りの時点で隔離する。受け取り側は、その行を保存せずに 2xx を返す
 
 秘匿:
 
@@ -104,6 +105,12 @@ def normalize_endpoint(value: str) -> str:
     """
     text = value.strip().rstrip("/")
     return text.removesuffix(INGEST_PATH).rstrip("/")
+
+
+def _has_run_id(event: dict[str, Any]) -> bool:
+    """受け取り側が保存する事象かどうか。run_id が空でない文字列のときだけ保存される。"""
+    run_id = event.get("run_id")
+    return isinstance(run_id, str) and bool(run_id)
 
 
 def _parse_time(value: Any) -> float | None:
@@ -307,6 +314,13 @@ class JsonlSender:
                         result.quarantined += 1
                         lines.append(_Line(key, position, None, True))
                         continue
+                    if not _has_run_id(event):
+                        # 受け取り側は、run_id の無い事象を保存せずに 2xx を返す。送信済みとして数えると、
+                        # 保存されなかったことが出力に現れない。
+                        self._quarantine(text, "no_run_id")
+                        result.quarantined += 1
+                        lines.append(_Line(key, position, None, True))
+                        continue
                     done = str(event.get("event_id") or "") in self._pre_sent
                     lines.append(_Line(key, position, event, done))
         return lines
@@ -407,6 +421,8 @@ class JsonlSender:
                         continue
                     if not isinstance(event, dict) or event.get("event_type") != RUN_START:
                         continue
+                    if not _has_run_id(event):
+                        continue  # 読み取りの時点で隔離する
                     event_id = str(event.get("event_id") or "")
                     if event_id and event_id in seen:
                         continue

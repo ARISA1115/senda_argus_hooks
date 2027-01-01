@@ -116,6 +116,44 @@ def test_broken_lines_are_isolated_and_the_position_passes_them(tmp_path):
     assert sender(tmp_path, rx).run_once([src]).read == 0
 
 
+@pytest.mark.parametrize("run_id", ["missing", None, "", 7, {"a": 1}, ["r"]])
+def test_a_line_without_a_run_id_is_isolated_and_the_rest_is_sent(tmp_path, run_id):
+    src = tmp_path / "a.jsonl"
+    odd = ev(2)
+    if run_id == "missing":
+        odd.pop("run_id")
+    else:
+        odd["run_id"] = run_id
+    write(src, [ev(1), odd, ev(3)])
+    rx = Receiver()
+    result = sender(tmp_path, rx).run_once([src])
+    assert result.quarantined == 1 and result.sent == 2 and rx.ids() == ["e1", "e3"]
+    isolated = [json.loads(line) for line in (tmp_path / "q.jsonl").read_text().splitlines()]
+    assert [item["reason"] for item in isolated] == ["no_run_id"]
+    assert sender(tmp_path, rx).run_once([src]).read == 0
+
+
+def test_a_start_without_a_run_id_is_isolated_once_and_not_sent(tmp_path):
+    src = tmp_path / "a.jsonl"
+    start = ev(1, event_type="agent.run.started")
+    start.pop("run_id")
+    write(src, [start, ev(2)])
+    rx = Receiver()
+    result = sender(tmp_path, rx).run_once([src])
+    assert result.quarantined == 1 and rx.ids() == ["e2"]
+
+
+def test_a_dry_run_counts_a_line_without_a_run_id_and_writes_no_quarantine(tmp_path):
+    src = tmp_path / "a.jsonl"
+    odd = ev(2)
+    odd.pop("run_id")
+    write(src, [ev(1), odd])
+    rx = Receiver()
+    result = sender(tmp_path, rx).run_once([src], dry_run=True)
+    assert result.quarantined == 1 and result.read == 1 and rx.calls == 0
+    assert not (tmp_path / "q.jsonl").exists()
+
+
 def test_a_line_being_written_is_read_only_after_it_is_complete(tmp_path):
     src = tmp_path / "a.jsonl"
     complete = json.dumps(ev(1)) + "\n"
